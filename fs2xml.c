@@ -38,6 +38,8 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <unistd.h>
+#include <time.h>
 
 #include "local.h"
 
@@ -49,6 +51,7 @@ FILE *fout;
 
 int row_limit = 40;
 
+/* No longer required as replaced with native calls
 char* readCommand(const char* cmd, char* buf, int maxbuf)
 {
 	FILE* fp = popen(cmd, "r");
@@ -60,16 +63,31 @@ char* readCommand(const char* cmd, char* buf, int maxbuf)
 		return ans;
 	}
 }
+*/
+
 char* getHostname(char* buf, int maxbuf) {
-	return readCommand("hostname", buf, maxbuf);
+	if (gethostname(buf, maxbuf) != 0) {
+		snprintf(buf, maxbuf, "unknown");
+	} else {
+		buf[maxbuf - 1] = '\0';
+	}
+	return buf;
 }
 
 char* getUptime(char * buf, int maxbuf) {
-	return readCommand("uptime", buf, 10);
+	time_t now = time(NULL);
+	struct tm tm_now;
+	localtime_r(&now, &tm_now);
+	strftime(buf, maxbuf, " %H:%M:%S", &tm_now);
+	return buf;
 }
 
 char* getDate(char *buf, int maxbuf) {
-	return readCommand("date", buf, maxbuf);
+	time_t now = time(NULL);
+	struct tm tm_now;
+	localtime_r(&now, &tm_now);
+	strftime(buf, maxbuf, "%a %b %e %H:%M:%S %Z %Y", &tm_now);
+	return buf;
 }
 
 void printInfo() {
