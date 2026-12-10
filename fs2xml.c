@@ -40,6 +40,8 @@
 #include <string.h>
 #include <unistd.h>
 #include <time.h>
+#include <dirent.h>
+#include <fnmatch.h>
 
 #include "local.h"
 
@@ -50,6 +52,10 @@
 FILE *fout;
 
 int row_limit = 40;
+
+static const char *reg_pattern = "*0x*";
+static char *dump_dir = NULL;
+static int interval = 0;
 
 /* No longer required as replaced with native calls
 char* readCommand(const char* cmd, char* buf, int maxbuf)
@@ -64,6 +70,17 @@ char* readCommand(const char* cmd, char* buf, int maxbuf)
 	}
 }
 */
+
+static int reg_filter(const struct dirent *dir) {
+    return fnmatch(reg_pattern, dir->d_name, 0) == 0;
+}
+
+static int reg_sort(const struct dirent **a, const struct dirent **b)
+{
+    if ((*a)->d_ino > (*b)->d_ino) return 1;
+    if ((*a)->d_ino < (*b)->d_ino) return -1;
+    return 0;
+}
 
 char* getHostname(char* buf, int maxbuf) {
 	if (gethostname(buf, maxbuf) != 0) {
@@ -202,7 +219,73 @@ void printRecordStdinValue(int id, const char* name)
 	printV2();
 	fprintf(fout, "\t</acqData>\n");
 	free(inbuf);
+	free(rows);
 }
+
+void printRecordDumpRegs(int id, const char *name, const char *dir) {
+    struct dirent **namelist = NULL;
+    int nn = scandir(dir, &namelist, reg_filter, reg_sort);
+    if (nn < 0) {
+	perror(dir);
+	return;
+    }
+
+    char *inbuf = malloc(MAXBUF);
+    char **rows = calloc(250, sizeof(char *));
+    char *l1 = inbuf;
+    int rem = MAXBUF;
+    int row = 0;
+
+    for (int ii = 0; ii < nn; ++ii) {
+	if (row < 249 && rem > 1) {
+	    const char *kname = namelist[ii]->d_name;
+	    char path[1024];
+	    snprintf(path, sizeof(path), "%s/%s", dir, kname);
+
+	    FILE *fp = fopen(path, "r");
+	    if (fp) {
+		char value[80];
+		if (fgets(value, sizeof(value), fp)) {
+		    chomp(value);
+		    int n = snprintf(l1, rem, "%34s %s", kname, value);
+		    if (n > 0 && n < rem) {
+			rows[row++] = l1;
+			l1 += n + 1;
+			rem -= n + 1;
+		    }
+		}
+		fclose(fp);
+	    }
+	}
+	free(namelist[ii]);
+    }
+    free(namelist);
+
+    if ((row & 1) != 0) {
+	rows[row++] = "";
+    }
+
+    fprintf(fout, "\t<acqData id=\"%d\" n=\"%s\">\n", id, name ? name : "");
+    printV1();
+    if (row_limit == 0 || row < row_limit) {
+	for (int outrow = 0; outrow < row; ++outrow) {
+	    fprintf(fout, "%s\n", rows[outrow]);
+	}
+    } else {
+	int outmax = row / 2;
+	char **col1 = &rows[0];
+	char **col2 = &rows[outmax];
+	for (int outrow = 0; outrow < outmax; ++outrow) {
+	    fprintf(fout, "%40s %40s\n", col1[outrow], col2[outrow]);
+	}
+    }
+    printV2();
+    fprintf(fout, "\t</acqData>\n");
+
+    free(rows);
+    free(inbuf);
+}
+
 void printRecordSubProc(int id, const char* name, const char* proc)
 {
 	FILE *fp = popen(proc, "r");
@@ -252,7 +335,8 @@ enum MODE {
 	M_KVP_ARGV,		/* k v [k v] ...		*/
 	M_K_ARG_V_STDIN,	/* k arg, v=stdin		*/
 	M_K_ARGS_V_STDIN,	/* k $1 v=stdin1, k $2...       */
-	M_PROC			/* k arg v=$(arg)		*/
+	M_PROC,			/* k arg v=$(arg)		*/
+	M_DUMP_REGS		/* -d dir			*/
 } mode = M_NOTHING;
 
 static char *outfile;
@@ -277,12 +361,14 @@ static void insertSnippet(void)
 const char** processArgs(int argc, const char* argv[])
 {
 	static struct poptOption opt_table[] = {
-		{ "outfile", 'o', POPT_ARG_STRING, &outfile,	'o' },
+		{ "outfile", 'o', POPT_ARG_STRING, &outfile,	 0 },
 		{ "snippet", 's', POPT_ARG_STRING, &snippetfile, 0 },
 		{ "kvp",     0,   POPT_ARG_NONE,   0,		'k' },
 		{ "key",     'k', POPT_ARG_STRING, &key,	'Y' },
 		{ "keys",    'K', POPT_ARG_NONE,   0,           'K' },
 		{ "proc",    'p', POPT_ARG_NONE,   0,		'p' },
+		{ "dump-regs", 'd', POPT_ARG_STRING, &dump_dir, 'd'},
+		{ "interval",    'i', POPT_ARG_INT,   &interval, 0},
 		POPT_AUTOHELP
 		POPT_TABLEEND		
 	};
@@ -294,16 +380,12 @@ const char** processArgs(int argc, const char* argv[])
 	if (getenv("ROW_LIMIT")){
 		row_limit = atoi(getenv("ROW_LIMIT"));
 	}
+	if (getenv("DUMP_REGS_PATTERN")) {
+	    reg_pattern = getenv("DUMP_REGS_PATTERN");
+	}
 
 	while ((rc = poptGetNextOpt(opt_context)) > 0){
 		switch(rc){
-		case 'o':
-			fout = fopen(outfile, "w");
-			if (fout == 0){
-				perror(outfile);
-				exit(1);
-			}
-			break;
 		case 'k':
 			mode = M_KVP_ARGV;
 			break; 
@@ -315,7 +397,10 @@ const char** processArgs(int argc, const char* argv[])
 			break;
 		case 'p':
 			mode = M_PROC;
-			break;	
+			break;
+		case 'd':
+			mode = M_DUMP_REGS;
+			break;
 		}
 	}
 	if (mode == M_NOTHING){
@@ -330,52 +415,83 @@ const char** processArgs(int argc, const char* argv[])
 }
 
 int main(int argc, const char* argv[]){
-	int ii = 1;
-	char line[128];
 	const char** args = processArgs(argc, argv);
-	char* pext;
+	char tmpfile[256];
 
-	printHeader();
-
-	insertSnippet();
-
-	switch(mode){
-	case M_FILENAMES_ON_STDIN:
-		while (fgets(line, 128, stdin)){
-			printRecord(ii++, chomp(line));			
+	do {
+	    int ii = 1;
+	    char line[128];
+	    if (outfile) {
+		if (interval > 0) {
+		    snprintf(tmpfile, sizeof(tmpfile), "%s.tmp", outfile);
+		    fout = fopen(tmpfile, "w");
+		} else {
+		    fout = fopen(outfile, "w");
 		}
-		break;
-	case M_FILENAMES_ARGV:
-		for (ii = 0; args[ii] != NULL; ++ii){
-			printRecord(ii+1, args[ii]);
+		if (!fout) {
+		    perror(outfile);
+		    exit(1);
 		}
-		break;
-	case M_KVP_ARGV:
-		while (fgets(line, 128, stdin)){
-                        printRecordPair(ii++, chomp(line));
-               	}
-		break;
-	case M_K_ARGS_V_STDIN:
-		printRecordKargsVstdin(ii, args);
-		break;
-	case M_K_ARG_V_STDIN:
-		printRecordStdinValue(ii, key);
-		break;
-	case M_PROC:
-		for (ii = 0; args[ii] != NULL; ++ii){
-			if (ii&1){
-				printRecordSubProc(ii/2, args[ii-1], args[ii]);
-			}
-		}	
-		break;	
-	}
+	    } else {
+		fout = stdout;
+	    }
+	    printHeader();
+	    insertSnippet();
 
-	printFooter();
+	    switch(mode){
+	    case M_FILENAMES_ON_STDIN:
+		    while (fgets(line, sizeof(line), stdin)){
+			    printRecord(ii++, chomp(line));
+		    }
+		    break;
+	    case M_FILENAMES_ARGV:
+		    for (ii = 0; args[ii] != NULL; ++ii){
+			    printRecord(ii+1, args[ii]);
+		    }
+		    break;
+	    case M_KVP_ARGV:
+		    while (fgets(line, sizeof(line), stdin)){
+			    printRecordPair(ii++, chomp(line));
+		    }
+		    break;
+	    case M_K_ARGS_V_STDIN:
+		    printRecordKargsVstdin(ii, args);
+		    break;
+	    case M_K_ARG_V_STDIN:
+		    printRecordStdinValue(ii, key);
+		    break;
+	    case M_PROC:
+		    for (ii = 0; args[ii] != NULL; ++ii){
+			    if (ii&1){
+				    printRecordSubProc(ii/2, args[ii-1], args[ii]);
+			    }
+		    }
+		    break;
+	    case M_DUMP_REGS:
+		    printRecordDumpRegs(ii, key, dump_dir);
+		    break;
+	    }
 
-	if (outfile && (pext = strstr(outfile, ".tmp")) != 0){
-		char* tfile = line;
-		strcpy(tfile, outfile);
-		*pext = '\0';
-		rename(tfile, outfile);
-	}
+	    printFooter();
+
+	    if (outfile) {
+		fclose(fout);
+		if (interval > 0) {
+		    rename(tmpfile, outfile);
+		} else {
+		    char *pext = strstr(outfile, ".tmp");
+		    if (pext) {
+			char dest[256];
+			size_t len = (size_t)(pext - outfile);
+			memcpy(dest, outfile, len);
+			dest[len] = '\0';
+			rename(outfile, dest);
+		    }
+		}
+	    }
+	    if (interval > 0) {
+		sleep(interval);
+	    }
+	} while (interval > 0);
+	return 0;
 }
